@@ -1,0 +1,9 @@
+# 复制为 key.txt（脚本自动读取，切勿提交到 git）
+nano账号密码登录
+账号：your-account@example.com
+密码：your-password
+
+模型调用
+url：http://your-maas-endpoint/v1
+key：sk-xxxxxxxxxxxxxxxx
+model：DeepSeek-V4.1-Flash

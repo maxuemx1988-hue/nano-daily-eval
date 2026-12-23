@@ -1,0 +1,31 @@
+# 运行产物与凭据 —— 永不入库
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# 凭据
+key.txt
+*.key
+.env
+
+# 数据目录（若被误放在仓库内）
+nano-eval/
+runs/
+shots/
+logs/
+bank.json
+bank.md
+usage.json
+results.jsonl
+state.json
+asks.jsonl
+verdicts.json
+NEED_ATTENTION.txt
+REPORT.md
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,4 @@
+# PowerShell 脚本保持 CRLF，否则 Windows 上执行会出问题
+*.ps1 text eol=crlf
+*.py  text eol=lf
+*.md  text eol=lf
