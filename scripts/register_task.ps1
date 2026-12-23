@@ -238,7 +238,7 @@ param(
 
 
 
-  [int]$Timeout      = 420,
+  [int]$Timeout      = 900,
 
 
 
