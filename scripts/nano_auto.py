@@ -800,7 +800,11 @@ def cmd_ask(a) -> None:
             # 1) 先找可复用的历史任务（不新提问）
             reuse = None
             for e in reversed(ledger_all(date)):
-                if e.get("n") == n and e.get("phase") in ("generating", "ok", "submitted"):
+                if e.get("n") != n:
+                    continue
+                if e.get("phase") == "dead":
+                    break  # 本题更早的任务已作废（补缺模式），不再复用
+                if e.get("phase") in ("generating", "ok", "submitted"):
                     reuse = e
                     break
             panes, status, label = [], "fail", ""
@@ -823,8 +827,25 @@ def cmd_ask(a) -> None:
                     if status == "ok":
                         save_ok(rd, date, q, label, panes)
                         continue
-                    print(f"  等待结束，状态 {status}：不再重复提问，标记待复核", flush=True)
+                    if not a.retry_pending:
+                        print(f"  等待结束，状态 {status}：不再重复提问，标记待复核", flush=True)
+                        save_pending(rd, date, q, label, panes, status)
+                        continue
+                    print(f"  等待结束，状态 {status}：补缺模式 → 该任务作废，冷却后新开评测重提", flush=True)
+                    ledger_add(date, {"n": n, "label": label, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                      "phase": "dead", "src": "ask"})
                     save_pending(rd, date, q, label, panes, status)
+                    reuse = None
+                    time.sleep(a.cooldown)
+                elif a.retry_pending:
+                    print(f"  历史任务状态 {r.get('state')}（不可复用）：补缺模式 → 冷却后新开评测重提", flush=True)
+                    ledger_add(date, {"n": n, "label": reuse["label"], "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                      "phase": "dead", "src": "ask"})
+                    reuse = None
+                    time.sleep(a.cooldown)
+                else:
+                    print(f"  历史任务状态 {r.get('state')}：不复用也不重提，标记待复核", flush=True)
+                    save_pending(rd, date, q, reuse["label"], panes, status)
                     continue
 
             # 2) 需要新提问（仅当无在途任务）——受全天花配额约束
@@ -854,7 +875,7 @@ def cmd_ask(a) -> None:
             if status == "ok":
                 save_ok(rd, date, q, label, panes)
                 continue
-            if status == "fail" and a.retries > 0:
+            if status != "ok" and a.retries > 0 and (status == "fail" or a.retry_pending):
                 # 只有平台**明确**判失败才重开评测，且冷却后再来
                 notify(f"题{n} 平台明确失败（因失败未判定），{a.cooldown}s 后新开评测重试", "warn")
                 time.sleep(a.cooldown)
@@ -1085,11 +1106,16 @@ def cmd_vote(a) -> None:
             if not v:
                 continue
             winner = v["winner"]
-            label = v.get("task_label") or t.get("label") or ""
-            if not label:
-                qf = rd / f"q{n}.json"
-                if qf.exists():
-                    label = json.loads(qf.read_text(encoding="utf-8")).get("task_label", "")
+            # 注意：verdicts.json 可能是早期快照（重提过任务后 task_label 会过期），
+            # 所以「当前捕获的任务」优先：state.q.n.label > qN.json.task_label > verdicts.task_label
+            qf = rd / f"q{n}.json"
+            cur = {}
+            if qf.exists():
+                try:
+                    cur = json.loads(qf.read_text(encoding="utf-8"))
+                except Exception:
+                    cur = {}
+            label = cur.get("task_label") or t.get("label") or v.get("task_label") or ""
             print(f"\n▶ 题{n} 裁决={winner} 任务={label or '(未知)'}", flush=True)
             if not label:
                 notify(f"题{n} 不知道对应哪个评测任务，无法投票", "warn"); failed.append(n); continue
@@ -1107,8 +1133,30 @@ def cmd_vote(a) -> None:
                     log_result(date, n, winner, v.get("note", ""), [model_name(pp) for pp in panes[:2]])
                     state_set(date, n, voted=True, winner=winner, judged=winner)
                     done += 1
-                else:
-                    notify(f"题{n} 投票按钮与揭晓信息都不可见", "warn"); failed.append(n)
+                    continue
+                # 平台已明确判「因失败未判定」→ 这条任务永远没有投票按钮。
+                # 补缺模式下把该题作废（ledger=dead + qN.json status≠ok），下一轮 ask 会新开评测重提。
+                body_txt = page.evaluate("() => document.body.innerText.slice(0, 8000)")
+                if a.retry_pending and FAIL_PAT.search(body_txt):
+                    print("  平台已判该轮失败（无投票按钮）→ 标记该题作废，交由下一轮 ask 重提", flush=True)
+                    ledger_add(date, {"n": n, "label": label, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                      "phase": "dead", "src": "vote"})
+                    if (cur.get("task_label") or t.get("label")) == label:
+                        if qf.exists():
+                            try:
+                                rec = json.loads(qf.read_text(encoding="utf-8"))
+                                rec["status"] = "dead"
+                                rec["note"] = "平台判该轮失败，任务无法投票"
+                                qf.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+                            except Exception:
+                                pass
+                        state_set(date, n, captured="dead", voted=False)
+                    else:
+                        print("  （作废的是旧任务，当前捕获不受影响）", flush=True)
+                    notify(f"题{n}：平台该轮判定失败，任务已作废待重提", "warn")
+                    failed.append(n)
+                    continue
+                notify(f"题{n} 投票按钮与揭晓信息都不可见", "warn"); failed.append(n)
                 continue
             want = VOTE_LABELS[winner]
             tgt = next((b for b in btns if b["t"] == want), None)
@@ -1365,6 +1413,8 @@ def main() -> None:
     p.add_argument("--retries", type=int, default=1, help="平台明确失败后重试次数（默认仅 1 次）")
     p.add_argument("--cooldown", type=int, default=60, help="重试前冷却秒数")
     p.add_argument("--force", action="store_true")
+    p.add_argument("--retry-pending", action="store_true",
+                   help="补缺模式：上次任务失败/超时/停滞则冷却后新开评测重提该题（默认只等不复提）")
 
     p = add("scan", cmd_scan, "扫描历史任务建账本并复用已答完结果（不新提问）")
     p.add_argument("--file", default="")
@@ -1392,6 +1442,8 @@ def main() -> None:
     p.add_argument("--date", default=None)
     p.add_argument("--only", default="", help="只投指定题号，如 2,3")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--retry-pending", action="store_true",
+                   help="补缺模式：任务被平台判为『因失败未判定』而无投票按钮时，标记该题作废待重提")
 
     p = add("report", cmd_report, "生成日报")
     p.add_argument("--date", default=None)

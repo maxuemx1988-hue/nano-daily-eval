@@ -22,7 +22,15 @@
               ├─ nano_auto.py vote      按「待办」投票（不是按输入文件），并校验回执
               │
               └─ nano_auto.py status    对账门禁：答完未投票 / 抓取失败 / 题数不足 → 非零退出
+                                          │
+                                          └─ 门禁未过 → 自动补缺轮（ask --retry-pending → judge → vote → status）
+                                             直到题集要求的 5 题全绿，或轮数/时长预算用尽
 ```
+
+**自动补缺（必须答完 5 题）**：`run_daily.ps1` 把 抓取→裁决→投票→对账 包在循环里
+（默认 `-MaxRounds 4 -RoundGapSec 120 -DeadlineMin 120`）。某一轮对账非零就等冷却后再来一轮：
+已答完并投过票的题自动跳过，只补缺的（`ask --retry-pending` 会把失败/超时/停滞的旧任务在
+`asks.jsonl` 里标成 `dead`，冷却后新开评测重提该题）。全部答完并投票才算 `ALL GREEN`。
 
 失败即告警：写 `NEED_ATTENTION.txt` + Windows 桌面消息，并以非零码退出，**绝不"跑完算成功"**。
 
@@ -79,7 +87,7 @@ python scripts/nano_auto.py judge --only 1 --dry-run
 python scripts/nano_auto.py status
 ```
 
-注册每日随机时刻（8:00 起随机 ≤24 分，脚本再抖 0–5 分）：
+注册每日随机时刻（8:00 起随机 ≤15 分，脚本再抖 0–5 分 ⇒ 落在 08:00–08:20）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/register_task.ps1            # 默认 08:00 + 随机

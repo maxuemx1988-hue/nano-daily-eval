@@ -66,6 +66,15 @@ python scripts/nano_eval.py stats
      仍失败记 `status=fail`（指引要求标注失败）。
    - 等待到期但两栏仍无结论（典型：一栏答完、另一栏卡在「正在生成…」）→ 记 `status=pending`
      **不重问**，留给下次 `scan` 复核（这类任务往往后来自己出结果了）。
+   - **自动补缺模式**（`run_daily.ps1` 走的就是这条；手动加 `--retry-pending`）：
+     等待到期仍不成 → 把该任务在 `asks.jsonl` 记 `phase=dead`（不再复用），冷却 `--cooldown` 秒后
+     **新开评测重提该题**；对 `fail`/`stalled`/`timeout` 都允许这样补。
+     外层 `run_daily.ps1` 会把 抓取→裁决→投票→对账 循环 `-MaxRounds` 轮，直到 5 题全绿
+     （轮数上限 4 / 轮间冷却 120s / 总时长 120min，均可参数覆盖）。
+   - 还有一种「答完但没法投」：任务被平台判成 `本轮结果：因失败未判定`，投票按钮永远不出现。
+     `vote --retry-pending` 会识别它（无投票按钮 + 页面明确失败），把该任务记 `dead`、
+     `qN.json` 的 `status` 置为 `dead`、`state.captured=dead`，于是下一轮 `ask --retry-pending`
+     会跳过复用、直接新开评测重提该题（而不是无意义地反复点投票）。
 4. **裁决**：`nano_auto.py judge` —— 读 `key.txt` 的「模型调用」段（url/key/model），把 `qN.json` 的
    `question`/`keys`/`A`/`B` 发给模型，产出 `verdicts.json`（OpenAI 兼容接口，含 429 退避与截断重试）。
    **不需要 pi**；`references/daily-prompt.md` 仅作为「让 pi 代跑」的可选路径保留。

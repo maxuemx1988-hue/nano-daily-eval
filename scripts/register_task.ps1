@@ -14,7 +14,7 @@
 
 
 
-#   触发：每天 08:00:00 起，Task Scheduler 原生 RandomDelay 随机延后 ≤24 分钟
+#   触发：每天 08:00:00 起，Task Scheduler 原生 RandomDelay 随机延后 ≤15 分钟
 
 
 
@@ -30,7 +30,7 @@
 
 
 
-#         + 脚本内再抖动 0~5 分钟  ⇒  实际启动落在 08:00–08:30，且秒数不整（如 08:02:56）
+#         + 脚本内再抖动 0~5 分钟  ⇒  实际启动落在 08:00–08:20，且秒数不整（如 08:02:56）
 
 
 
@@ -142,7 +142,7 @@ param(
 
 
 
-  [int]$RandomDelayMin = 24,
+  [int]$RandomDelayMin = 15,
 
 
 
@@ -271,6 +271,12 @@ param(
 
 
   [int]$MaxNewTasks  = 12,
+
+  [int]$MaxRounds    = 4,
+
+  [int]$RoundGapSec  = 120,
+
+  [int]$DeadlineMin  = 120,
 
 
 
@@ -1006,39 +1012,8 @@ $hl = if ($Headless) { " -Headless" } else { "" }
 
 
 
-$arg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$runner`" " +
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-       "-SkillDir `"$SkillDir`" -DataDir `"$DataDir`" -WorkDir `"$WorkDir`" " +
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-       "-Timeout $Timeout -Retries $Retries -MaxNewTasks $MaxNewTasks -JitterMaxSec $JitterMaxSec$hl"
+$inner = "& '$runner' -SkillDir '$SkillDir' -DataDir '$DataDir' -WorkDir '$WorkDir' -Timeout $Timeout -Retries $Retries -MaxNewTasks $MaxNewTasks -JitterMaxSec $JitterMaxSec -MaxRounds $MaxRounds -RoundGapSec $RoundGapSec -DeadlineMin $DeadlineMin$hl"
+$arg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"$inner`""
 
 
 
@@ -1148,7 +1123,7 @@ $xml = @"
 
 
 
-    <Description>Nano AI求解测验 每日自动打卡（随机时段 08:00-08:30，纯脚本流水线，不依赖 pi）</Description>
+    <Description>Nano AI求解测验 每日自动打卡（随机时段 $($start.ToString('HH:mm'))-$($windowEnd.ToString('HH:mm'))，纯脚本流水线，不依赖 pi）</Description>
 
 
 

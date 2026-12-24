@@ -20,6 +20,12 @@ param(
 
   [int]$JitterMaxSec  = 0,
 
+  [int]$MaxRounds     = 4,        # 自动补缺轮数上限（每轮 ask→judge→vote→status）
+
+  [int]$RoundGapSec   = 120,      # 两轮补缺之间的冷却秒数
+
+  [int]$DeadlineMin   = 120,      # 整个补缺循环的总时长预算（分钟）
+
   [switch]$Headless,
 
   [switch]$SkipAsk
@@ -181,56 +187,81 @@ try {
 
 
 
-  # ---------- 3. 抓取 ----------
+  # ---------- 3~6. 抓取 → 裁决 → 投票 → 对账（自动补缺：没答完 5 题就一直补） ----------
 
-  if (-not $SkipAsk) {
+  $round = 0
 
-    Say "step 3/6 ask (capture both models)"
+  $gate  = 1
 
-    $askArgs = @("ask", "--date", $Date, "--timeout", "$Timeout", "--retries", "$Retries", "--max-new-tasks", "$MaxNewTasks")
-    if ($Headless) { $askArgs += "--headless" }
-    $null = Run-Logged { & $py $auto @askArgs }
+  $t0    = Get-Date
 
-  } else {
+  while ($true) {
 
-    Say "step 3/6 ask SKIPPED"
+    $round++
+
+    Say ("===== round {0}/{1} =====" -f $round, $MaxRounds)
+
+    # ---------- 3. 抓取 ----------
+
+    if (-not $SkipAsk) {
+
+      Say "step 3/6 ask (capture both models)"
+
+      $askArgs = @("ask", "--date", $Date, "--timeout", "$Timeout", "--retries", "$Retries", "--max-new-tasks", "$MaxNewTasks", "--retry-pending")
+
+      if ($Headless) { $askArgs += "--headless" }
+
+      $null = Run-Logged { & $py $auto @askArgs }
+
+    } else {
+
+      Say "step 3/6 ask SKIPPED"
+
+    }
+
+    # ---------- 4. 裁决（模型 API，无需 pi） ----------
+
+    Say "step 4/6 judge (LLM API)"
+
+    $jc = Run-Logged { & $py $auto judge --date $Date }
+
+    if ($jc -ne 0) { Say "judge 有未完成项（exit $jc），继续尝试投已判部分" }
+
+    # ---------- 5. 投票 ----------
+
+    Say "step 5/6 vote"
+
+    $voteArgs = @("vote", "--date", $Date, "--retry-pending"); if ($Headless) { $voteArgs += "--headless" }
+
+    $vc = Run-Logged { & $py $auto @voteArgs }
+
+    if ($vc -ne 0) { Say "vote 有未完成项（exit $vc）" }
+
+    # ---------- 6. 对账门禁 ----------
+
+    Say "step 6/6 reconcile gate"
+
+    $gate = Run-Logged { & $py $auto status --date $Date }
+
+    if ($gate -eq 0) { break }
+
+    $elapsed = [int]((Get-Date) - $t0).TotalMinutes
+
+    if ($round -ge $MaxRounds) { Say ("补缺轮数用尽（{0} 轮，已用 {1} 分钟），仍有缺项" -f $MaxRounds, $elapsed); break }
+
+    if ($elapsed -ge $DeadlineMin) { Say ("总时长预算用尽（{0} 分钟），仍有缺项" -f $DeadlineMin); break }
+
+    Say ("对账未通过(exit {0})：{1}s 后开始第 {2} 轮自动补缺（哪题缺就补哪题）" -f $gate, $RoundGapSec, ($round + 1))
+
+    Start-Sleep -Seconds $RoundGapSec
 
   }
 
+  # 收尾：刷新日报（循环中间的 report 只是快照，投票完可能过期）
 
-
-  # ---------- 4. 裁决（模型 API，无需 pi） ----------
-
-  Say "step 4/6 judge (LLM API)"
-
-  $jc = Run-Logged { & $py $auto judge --date $Date }
-
-  if ($jc -ne 0) { Say "judge 有未完成项（exit $jc），继续尝试投已判部分" }
-
-
-
-  # ---------- 5. 投票 ----------
-
-  Say "step 5/6 vote"
-
-  $voteArgs = @("vote", "--date", $Date); if ($Headless) { $voteArgs += "--headless" }
-  $vc = Run-Logged { & $py $auto @voteArgs }
-
-  if ($vc -ne 0) { Say "vote 有未完成项（exit $vc）" }
-
-
-
-  # ---------- 6. 对账门禁 ----------
-
-  Say "step 6/6 reconcile gate"
-
-  $gate = Run-Logged { & $py $auto status --date $Date }
-
-
+  $null = Run-Logged { & $py $auto report --date $Date }
 
   $null = Run-Logged { & $py $quiz stats }
-
-
 
   if ($gate -ne 0) { Fail $gate ("对账未通过(exit {0})：见 runs/<date>/state.json 与 status 输出" -f $gate) }
 
