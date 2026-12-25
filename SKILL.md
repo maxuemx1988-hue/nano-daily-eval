@@ -75,6 +75,11 @@ python scripts/nano_eval.py stats
      `vote --retry-pending` 会识别它（无投票按钮 + 页面明确失败），把该任务记 `dead`、
      `qN.json` 的 `status` 置为 `dead`、`state.captured=dead`，于是下一轮 `ask --retry-pending`
      会跳过复用、直接新开评测重提该题（而不是无意义地反复点投票）。
+   - **任务标签别在刚发完题时抢读**：提交后侧栏新条目先是 `创建中…`，几秒后才变成
+     `任务 MM-DD HH:MM:SS`。所以 `ask` 改成轮询等标签（`find_new_label`，最多 ~16s），
+     抓完答案若仍为空则按题面回填（`recover_label_by_question`）；`vote` 遇到空标签也会先按题面
+     在侧栏匹配回填再投；`scan` 会把「已 ok 但缺 label」的题补全。三者兜底，避免出现
+     「抓到了却不知道投哪条任务」。
 4. **裁决**：`nano_auto.py judge` —— 读 `key.txt` 的「模型调用」段（url/key/model），把 `qN.json` 的
    `question`/`keys`/`A`/`B` 发给模型，产出 `verdicts.json`（OpenAI 兼容接口，含 429 退避与截断重试）。
    **不需要 pi**；`references/daily-prompt.md` 仅作为「让 pi 代跑」的可选路径保留。

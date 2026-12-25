@@ -567,6 +567,34 @@ def sidebar_labels(page) -> list[str]:
     return page.evaluate(JS_SIDEBAR) or []
 
 
+def find_new_label(page, seen: set[str], tries: int = 8, gap_ms: int = 2000) -> str:
+    """提交后侧栏新条目会先渲染成『创建中…』，任务标签要过几秒才出现 → 轮询等它。"""
+    for _ in range(max(1, tries)):
+        fresh = [x for x in sidebar_labels(page) if x not in seen]
+        if fresh:
+            return fresh[-1]
+        page.wait_for_timeout(gap_ms)
+    return ""
+
+
+def _norm_qtext(t: str) -> str:
+    return re.sub(r"\s+", "", t or "")
+
+
+def recover_label_by_question(page, question: str, exclude=(), limit: int = 10) -> str:
+    """标签缺失的兜底：拿题面前 40 字去最近若干条侧栏任务里比对，命中就回填标签（不新提问）。"""
+    qn = _norm_qtext(question)[:40]
+    if len(qn) < 12:
+        return ""
+    for lab in sidebar_labels(page)[:limit]:
+        if lab in exclude:
+            continue
+        r = read_task(page, lab, settle_ms=1200)
+        if qn in _norm_qtext(r.get("question", "")):
+            return lab
+    return ""
+
+
 # ---------------------------------------------------------------- ask
 
 def ledger_path(date: str) -> pathlib.Path:
@@ -759,6 +787,17 @@ def cmd_scan(a) -> None:
                        "attempts": 0, "status": "ok", "source": "scan"}
                 fp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
                 print(f"✓ 题{n} 已用历史任务 {r['label']} 存档（未新提问）", flush=True)
+            elif r["state"] == "ok" and fp.exists():
+                # 已存档但缺任务标签（提交时侧栏还是“创建中…”）→ 补全，便于后续投票
+                try:
+                    rec = json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    rec = {}
+                if rec.get("status") == "ok" and not rec.get("task_label"):
+                    rec["task_label"] = r["label"]
+                    fp.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+                    state_set(date, n, label=r["label"])
+                    print(f"↻ 题{n} 补全任务标签：{r['label']}", flush=True)
             ledger_add(date, {"n": n, "label": r["label"], "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                               "phase": r["state"], "src": "scan"})
         report_quick(date)
@@ -804,7 +843,7 @@ def cmd_ask(a) -> None:
                     continue
                 if e.get("phase") == "dead":
                     break  # 本题更早的任务已作废（补缺模式），不再复用
-                if e.get("phase") in ("generating", "ok", "submitted"):
+                if e.get("phase") in ("generating", "ok", "submitted") and e.get("label"):
                     reuse = e
                     break
             panes, status, label = [], "fail", ""
@@ -861,8 +900,7 @@ def cmd_ask(a) -> None:
             if not send_question(page, q["question"]):
                 notify(f"题{n} 提交失败", "error"); continue
             shot(page, f"q{n}_sent")
-            labels = [x for x in sidebar_labels(page) if x not in seen]
-            label = labels[-1] if labels else ""
+            label = find_new_label(page, seen)
             ledger_add(date, {"n": n, "label": label, "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                               "phase": "generating", "src": "ask"})
             _st = state_load(date)
@@ -871,6 +909,12 @@ def cmd_ask(a) -> None:
             state_save(date, _st)
             print(f"  已提交，任务 {label}；等待两款模型作答…", flush=True)
             panes, status = wait_panes(page, a.timeout)
+
+            if not label:
+                # 提交时侧栏还显示“创建中…”，此时任务已生成 → 按题面回填标签
+                label = recover_label_by_question(page, q["question"], exclude=seen)
+                if label:
+                    print(f"  ↻ 回填任务标签：{label}", flush=True)
 
             if status == "ok":
                 save_ok(rd, date, q, label, panes)
@@ -881,8 +925,7 @@ def cmd_ask(a) -> None:
                 time.sleep(a.cooldown)
                 seen = set(sidebar_labels(page))
                 if new_eval(page) and send_question(page, q["question"]):
-                    labels = [x for x in sidebar_labels(page) if x not in seen]
-                    label = labels[-1] if labels else label
+                    label = find_new_label(page, seen) or label
                     ledger_add(date, {"n": n, "label": label,
                                       "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                       "phase": "generating", "src": "retry"})
@@ -891,6 +934,10 @@ def cmd_ask(a) -> None:
                     state_save(date, _st)
                     print(f"  重试已提交 {label}，等待…", flush=True)
                     panes, status = wait_panes(page, a.timeout)
+                    if not label:
+                        label = recover_label_by_question(page, q["question"], exclude=seen) or label
+                        if label:
+                            print(f"  ↻ 回填任务标签：{label}", flush=True)
                     if status == "ok":
                         save_ok(rd, date, q, label, panes)
                         continue
@@ -1116,6 +1163,19 @@ def cmd_vote(a) -> None:
                 except Exception:
                     cur = {}
             label = cur.get("task_label") or t.get("label") or v.get("task_label") or ""
+            if not label:
+                # 兜底：ask 没抓到标签（侧栏当时还是“创建中…”）→ 按题面在侧栏匹配回填
+                label = recover_label_by_question(page, cur.get("question") or t.get("question") or "")
+                if label:
+                    print(f"  ↻ 按题面回填任务标签：{label}", flush=True)
+                    try:
+                        if qf.exists():
+                            rec = json.loads(qf.read_text(encoding="utf-8"))
+                            rec["task_label"] = label
+                            qf.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+                    except Exception:
+                        pass
+                    state_set(date, n, label=label)
             print(f"\n▶ 题{n} 裁决={winner} 任务={label or '(未知)'}", flush=True)
             if not label:
                 notify(f"题{n} 不知道对应哪个评测任务，无法投票", "warn"); failed.append(n); continue
