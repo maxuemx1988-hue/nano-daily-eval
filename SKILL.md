@@ -75,6 +75,11 @@ python scripts/nano_eval.py stats
      `vote --retry-pending` 会识别它（无投票按钮 + 页面明确失败），把该任务记 `dead`、
      `qN.json` 的 `status` 置为 `dead`、`state.captured=dead`，于是下一轮 `ask --retry-pending`
      会跳过复用、直接新开评测重提该题（而不是无意义地反复点投票）。
+   - **平台侧栏条目有两种形态**（2026-12-29 起改版）：旧版 `任务 MM-DD HH:MM:SS`；新版显示
+     **题目标题**（跑马灯，DOM 里标题重复两份，且 hover/选中时位移动画）。
+     因此：`JS_SIDEBAR` 两种都认并去掉重复标题；点条目改用 `click_sidebar_label()`
+     取外框坐标鼠标直点（Playwright 默认 click 会因“元素不稳定”等到超时）；
+     `vote` 里旧标签点不到时按题面 `recover_label_by_question()` 重新定位并回填。
    - **任务标签别在刚发完题时抢读**：提交后侧栏新条目先是 `创建中…`，几秒后才变成
      `任务 MM-DD HH:MM:SS`。所以 `ask` 改成轮询等标签（`find_new_label`，最多 ~16s），
      抓完答案若仍为空则按题面回填（`recover_label_by_question`）；`vote` 遇到空标签也会先按题面

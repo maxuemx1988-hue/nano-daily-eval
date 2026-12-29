@@ -203,9 +203,37 @@ JS_MARK_NEW = r"""
 """
 
 JS_SIDEBAR = r"""
-() => [...document.querySelectorAll('button,a,div[class*="cursor-pointer"]')]
-  .map(el => (el.innerText || '').trim())
-  .filter(t => /^(评测任务|任务)\s*\d{1,2}-\d{1,2}/.test(t))
+() => {
+  const out = [], seen = new Set();
+  const clean = (raw) => {
+    let t = (raw || '').replace(/\s+/g, ' ').trim();
+    // 新版侧栏标题是跑马灯：同一标题在 DOM 里重复两份（可能用空格/换行/无分隔）→ 去重
+    if (t.length >= 8 && t.length % 2 === 0) {
+      const half = t.slice(0, t.length / 2);
+      if (half === t.slice(t.length / 2)) return half;
+    }
+    for (let i = 1; i < t.length - 1; i++) {
+      const left = t.slice(0, i).trim();
+      if (left.length >= 6 && left === t.slice(i).trim()) return left;
+    }
+    return t;
+  };
+  const add = (t) => { if (t && !seen.has(t)) { seen.add(t); out.push(t); } };
+  const oldRe = /^(评测任务|任务)\s*\d{1,2}-\d{1,2}/;
+  const skip = new Set(['返回工作台', '新建', '新建评测', 'AI求解', '语料检验', '历史任务', '创建中…', '创建中...']);
+  for (const el of document.querySelectorAll('a,button,div[class*="cursor-pointer"]')) {
+    const raw = el.innerText || '';
+    if (!raw) continue;
+    const t = clean(raw);
+    if (oldRe.test(t)) { add(t); continue; }
+    // 新版：侧栏任务条目 <a class="... rounded-xl ...">，文本=题目标题
+    if (el.tagName === 'A') {
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (/rounded-xl|session-title/.test(cls) && t.length >= 10 && t.length <= 120 && !skip.has(t)) add(t);
+    }
+  }
+  return out;
+}
 """
 
 JS_DIALOG = r"""
@@ -577,18 +605,61 @@ def find_new_label(page, seen: set[str], tries: int = 8, gap_ms: int = 2000) -> 
     return ""
 
 
+JS_SIDEBAR_POINT = r"""
+(lab) => {
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const els = [...document.querySelectorAll('a,button,div[class*="cursor-pointer"]')];
+  for (const el of els) {
+    if (!vis(el)) continue;
+    const t = norm(el.innerText);
+    if (!t) continue;
+    // 条目标题可能是「标题 标题」（跑马灯两份）→ 用 startsWith 容错
+    if (t === lab || (t.startsWith(lab) && t.length <= lab.length * 2 + 4)) {
+      const r = el.getBoundingClientRect();
+      if (r.width < 20 || r.height < 10) continue;
+      return {x: Math.round(r.x + Math.min(60, r.width / 2)), y: Math.round(r.y + r.height / 2)};
+    }
+  }
+  return null;
+}
+"""
+
+
+def click_sidebar_label(page, label: str, settle_ms: int = 3000) -> bool:
+    """点选侧栏任务条目。
+
+    新版侧栏标题是跑马灯动画（hover/选中时位移），Playwright 的 click 会因
+    “元素不稳定”一直等到超时 → 改为取条目外框坐标直接鼠标点击。
+    """
+    pt = page.evaluate(JS_SIDEBAR_POINT, label)
+    if not pt:
+        print(f"    [warn] 侧栏找不到条目：{label}", flush=True)
+        return False
+    page.mouse.click(pt["x"], pt["y"])
+    page.wait_for_timeout(settle_ms)
+    return True
+
+
 def _norm_qtext(t: str) -> str:
     return re.sub(r"\s+", "", t or "")
 
 
-def recover_label_by_question(page, question: str, exclude=(), limit: int = 10) -> str:
-    """标签缺失的兜底：拿题面前 40 字去最近若干条侧栏任务里比对，命中就回填标签（不新提问）。"""
+def recover_label_by_question(page, question: str, exclude=(), limit: int = 12) -> str:
+    """标签不可用时的兜底：拿题面去侧栏条目里比对，命中就回填标签（不新提问）。
+
+    侧栏条目有两种形态：旧版 `任务 MM-DD HH:MM:SS`、新版 `题目标题`（平台自动生成，
+    与题集里的 title/question 字面不同），所以先做字符串快配，再逐条点开用 JS_QUESTION 比对。
+    """
     qn = _norm_qtext(question)[:40]
     if len(qn) < 12:
         return ""
-    for lab in sidebar_labels(page)[:limit]:
-        if lab in exclude:
-            continue
+    labs = [x for x in sidebar_labels(page) if x not in exclude]
+    for lab in labs[:limit]:
+        ln = _norm_qtext(lab)
+        if ln[:20] and ln[:20] in qn:
+            return lab
+    for lab in labs[:limit]:
         r = read_task(page, lab, settle_ms=1200)
         if qn in _norm_qtext(r.get("question", "")):
             return lab
@@ -716,11 +787,8 @@ def state_sync(date: str) -> dict:
 
 def read_task(page, label: str, settle_ms: int = 4000) -> dict:
     """打开侧栏某条评测任务，读回：用户提问 / 两栏内容。"""
-    try:
-        page.get_by_text(label, exact=True).first.click(timeout=8000)
-    except Exception:
+    if not click_sidebar_label(page, label, settle_ms=settle_ms):
         return {}
-    page.wait_for_timeout(settle_ms)
     q = page.evaluate(JS_QUESTION)
     panes = page.evaluate(JS_PANES) or []
     A = panes[0]["text"] if len(panes) > 0 else ""
@@ -1162,28 +1230,34 @@ def cmd_vote(a) -> None:
                     cur = json.loads(qf.read_text(encoding="utf-8"))
                 except Exception:
                     cur = {}
+            def _click_task(lab: str) -> bool:
+                return click_sidebar_label(page, lab, settle_ms=4000)
+
+            def _remember(lab: str) -> None:
+                try:
+                    if qf.exists():
+                        rec = json.loads(qf.read_text(encoding="utf-8"))
+                        rec["task_label"] = lab
+                        qf.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+                except Exception:
+                    pass
+                state_set(date, n, label=lab)
+
             label = cur.get("task_label") or t.get("label") or v.get("task_label") or ""
-            if not label:
-                # 兜底：ask 没抓到标签（侧栏当时还是“创建中…”）→ 按题面在侧栏匹配回填
-                label = recover_label_by_question(page, cur.get("question") or t.get("question") or "")
-                if label:
-                    print(f"  ↻ 按题面回填任务标签：{label}", flush=True)
-                    try:
-                        if qf.exists():
-                            rec = json.loads(qf.read_text(encoding="utf-8"))
-                            rec["task_label"] = label
-                            qf.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
-                    except Exception:
-                        pass
-                    state_set(date, n, label=label)
             print(f"\n▶ 题{n} 裁决={winner} 任务={label or '(未知)'}", flush=True)
-            if not label:
-                notify(f"题{n} 不知道对应哪个评测任务，无法投票", "warn"); failed.append(n); continue
-            try:
-                page.get_by_text(label, exact=True).first.click(timeout=8000)
-                page.wait_for_timeout(4000)
-            except Exception:
-                notify(f"题{n} 回访任务失败：{label}", "warn"); failed.append(n); continue
+            clicked = bool(label) and _click_task(label)
+            if not clicked:
+                # 标签缺失 / 侧栏已改版（新版条目显示题目标题，旧 `任务 MM-DD` 标签不再存在）
+                if label:
+                    print(f"  标签「{label}」在侧栏已不存在（平台改版？）→ 按题面重新定位", flush=True)
+                newlab = recover_label_by_question(page, cur.get("question") or t.get("question") or "")
+                if newlab and newlab != label:
+                    label = newlab
+                    print(f"  ↻ 按题面回填任务标签：{label}", flush=True)
+                    _remember(label)
+                    clicked = _click_task(label)
+            if not clicked:
+                notify(f"题{n} 回访任务失败：{label or '(无标签)'}", "warn"); failed.append(n); continue
             btns = page.evaluate(JS_VOTE_BTNS)
             if not btns:
                 # 可能已经投过了：以"栏头已揭晓模型名"为准
